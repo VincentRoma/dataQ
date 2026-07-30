@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+web/dist/
+.runs/
+*.p8
+*.pem
+.DS_Store
+.pytest_cache/
+web/tsconfig.tsbuildinfo
