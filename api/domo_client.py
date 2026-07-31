@@ -7,8 +7,12 @@ instances that only honour one.
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import date as date_cls
+from datetime import datetime as datetime_cls
+from pathlib import Path
+from typing import Any, Callable
 
 import httpx
 
@@ -302,6 +306,148 @@ class DomoClient:
             types=types,
         )
 
+    # ---------------------------------------------------------------- export
+
+    # Bulk CSV export endpoints, newest naming first.
+    _EXPORT_PATHS = (
+        ("GET", "/api/data/v1/data-sources/{id}/dataversions/latest"),
+        ("POST", "/api/data/v1/data-sources/{id}/dataversions/latest"),
+        ("GET", "/api/data/v3/datasources/{id}/dataversions/latest"),
+    )
+
+    def export_csv(
+        self,
+        dataset_id: str,
+        destination: Path,
+        expected_rows: int | None = None,
+        page_size: int = 50_000,
+        progress: Callable[[int], None] | None = None,
+    ) -> ExportResult:
+        """Write the whole dataset to `destination` as CSV.
+
+        Prefers a single bulk export (one atomic snapshot). Falls back to paging
+        the query API, which is the only path guaranteed to exist -- at the cost
+        of a possibly torn read across pages, which `ExportResult` reports.
+        """
+        try:
+            result = self._bulk_export(dataset_id, destination)
+            if result is not None:
+                if progress:
+                    progress(result.rows)
+                return result
+        except DomoAuthError:
+            raise
+        except DomoError:
+            pass  # fall through to the query path
+
+        return self._export_via_query(dataset_id, destination, expected_rows, page_size, progress)
+
+    def _bulk_export(self, dataset_id: str, destination: Path) -> ExportResult | None:
+        params = {"includeHeader": "true", "fileName": "export.csv"}
+        headers = {"Accept": "text/csv"}
+
+        for method, template in self._EXPORT_PATHS:
+            path = template.format(id=dataset_id)
+            try:
+                with self._client.stream(method, path, params=params, headers=headers) as response:
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        raise DomoAuthError(
+                            "Domo redirected to login — the session token is expired."
+                        )
+                    if response.status_code in (401, 403):
+                        raise DomoAuthError(
+                            f"Domo rejected the session token ({response.status_code})."
+                        )
+                    if response.status_code >= 400:
+                        continue
+
+                    content_type = response.headers.get("content-type", "")
+                    if "html" in content_type:
+                        raise DomoAuthError("Domo returned a login page instead of the export.")
+                    if "json" in content_type:
+                        continue  # an error envelope, not the file
+
+                    written = 0
+                    with destination.open("wb") as handle:
+                        for chunk in response.iter_bytes():
+                            handle.write(chunk)
+                            written += len(chunk)
+
+                if written == 0:
+                    continue
+                return ExportResult(rows=_count_csv_rows(destination), bytes=written, method="bulk-export")
+
+            except DomoAuthError:
+                raise
+            except httpx.HTTPError:
+                continue
+        return None
+
+    def _export_via_query(
+        self,
+        dataset_id: str,
+        destination: Path,
+        expected_rows: int | None,
+        page_size: int,
+        progress: Callable[[int], None] | None,
+    ) -> ExportResult:
+        page_size = max(1, page_size)
+        total = 0
+        pages = 0
+        offset = 0
+
+        with destination.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle, quoting=csv.QUOTE_MINIMAL)
+            header_written = False
+
+            while True:
+                sql = f"SELECT * FROM table LIMIT {page_size} OFFSET {offset}"
+                result = self.query(dataset_id, sql)
+                pages += 1
+
+                if not header_written:
+                    writer.writerow(result.columns)
+                    header_written = True
+
+                for row in result.rows:
+                    writer.writerow([_csv_value(v) for v in row])
+
+                total += len(result.rows)
+                if progress:
+                    progress(total)
+
+                if len(result.rows) < page_size:
+                    break
+                offset += page_size
+
+                if expected_rows and total >= expected_rows:
+                    break
+
+        return ExportResult(
+            rows=total,
+            bytes=destination.stat().st_size,
+            method="paged-query",
+            pages=pages,
+        )
+
+
+def _count_csv_rows(path: Path) -> int:
+    """Data rows in a CSV, excluding the header. Quote-aware, so embedded
+    newlines inside a field are not miscounted as extra rows."""
+    with path.open("r", newline="", encoding="utf-8", errors="replace") as handle:
+        return max(0, sum(1 for _ in csv.reader(handle)) - 1)
+
+
+def _csv_value(value: Any) -> str:
+    """Render a query cell for CSV. Empty string means NULL on load."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, (datetime_cls, date_cls)):
+        return value.isoformat(sep=" ") if isinstance(value, datetime_cls) else value.isoformat()
+    return str(value)
+
 
 def _parse_search(data: Any) -> list[DomoDataset] | None:
     """Normalise a search response. `None` means the shape wasn't recognised."""
@@ -332,6 +478,19 @@ def _parse_search(data: Any) -> list[DomoDataset] | None:
             )
         )
     return results
+
+
+@dataclass
+class ExportResult:
+    rows: int
+    bytes: int
+    method: str  # "bulk-export" | "paged-query"
+    pages: int = 1
+
+    @property
+    def stable_snapshot(self) -> bool:
+        """A multi-page unordered read can tear if the dataset changes mid-export."""
+        return self.method == "bulk-export" or self.pages <= 1
 
 
 def quote_ident(name: str) -> str:

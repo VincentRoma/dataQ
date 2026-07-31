@@ -126,6 +126,104 @@ export interface ChromeProfile {
   path: string
 }
 
+// ---------------------------------------------------------------- transfers
+
+export type TransferStatus = RunStatus | 'skipped'
+export type WriteMode = 'replace' | 'append' | 'fail'
+
+export interface ColumnMapping {
+  source: string
+  target: string
+  type: string
+  renamed?: boolean
+}
+
+export interface PlanEntry {
+  datasetId: string
+  ok: boolean
+  error: string
+  domoName: string
+  suggestedName: string
+  nameChanged?: boolean
+  rowCount?: number | null
+  columnCount?: number
+  renamedColumns?: number
+  targetExists?: boolean
+  columns: ColumnMapping[]
+}
+
+export interface TransferPlan {
+  database: string
+  schema: string
+  items: PlanEntry[]
+}
+
+export interface TransferItemResult {
+  index: number
+  datasetId: string
+  domoName: string
+  targetTable: string
+  target: string
+  status: TransferStatus
+  step: string
+  error: string
+  startedAt: string | null
+  finishedAt: string | null
+  sourceRows: number | null
+  exportedRows: number | null
+  loadedRows: number | null
+  exportBytes: number | null
+  exportMethod: string
+  stableSnapshot: boolean
+  columnMapping: ColumnMapping[]
+  csvDeleted: boolean
+  warnings: string[]
+}
+
+export interface TransferSummary {
+  id: string
+  name: string
+  database: string
+  schema: string
+  mode: WriteMode
+  status: TransferStatus
+  error: string
+  createdAt: string
+  startedAt: string | null
+  finishedAt: string | null
+  totalSteps: number
+  completedSteps: number
+  progress: number
+  current: string
+  itemCount: number
+  totals: { completed: number; failed: number; skipped: number; pending: number }
+  rowsLoaded: number
+}
+
+export interface Transfer extends TransferSummary {
+  items: TransferItemResult[]
+}
+
+export interface TransferEvent {
+  type:
+    | 'snapshot'
+    | 'transfer_started'
+    | 'item_started'
+    | 'item_progress'
+    | 'item_finished'
+    | 'transfer_finished'
+    | 'progress'
+    | 'log'
+  ts: string
+  transfer?: TransferSummary
+  result?: Transfer
+  item?: TransferItemResult
+  index?: number
+  step?: string
+  level?: string
+  message?: string
+}
+
 export interface RunEvent {
   type:
     | 'snapshot'

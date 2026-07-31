@@ -1,8 +1,8 @@
 # domo-qa
 
-Compare Domo datasets against Snowflake tables from a local web UI. Search both
-catalogs, pick what to pair up, choose which checks to run, and watch results
-stream in live.
+Compare Domo datasets against Snowflake tables — and copy Domo datasets into
+Snowflake — from a local web UI. Search both catalogs, pick what to pair up,
+choose which checks to run, and watch results stream in live.
 
 Everything runs on your machine. Credentials live in a local `.env` and are
 never sent anywhere except to Domo and Snowflake themselves.
@@ -99,6 +99,45 @@ Filter the whole run by status, and search within an ID diff to find a specific
 key. Runs are saved to `.runs/` so history survives a restart. Opening a past
 run replays its full state.
 
+## Transfer: Domo → Snowflake
+
+The **Transfer** tab copies whole Domo datasets into Snowflake tables.
+
+1. Paste Domo dataset IDs (one per line, or comma/space separated) and pick the
+   target database and schema.
+2. **Analyze datasets** reads each dataset's name and schema and proposes a
+   normalised table name — `Sales — Québec (2024)` becomes `SALES_QUEBEC_2024`.
+   Accents are folded rather than dropped, camelCase is split, reserved words
+   are suffixed, and names that can't start with a digit get a leading
+   underscore. Column names are normalised the same way.
+3. Adjust any name inline, untick anything you don't want, choose a write mode,
+   and start. Existing target tables are flagged before you commit.
+4. Each dataset runs through five steps — read schema, export CSV, create table,
+   load, delete CSV — streamed live.
+5. On completion a **recap** lists every dataset, its final table name, rows
+   loaded, CSV size, and confirms the local files were deleted.
+
+Write modes: **Replace** drops and recreates the table, **Append** creates it
+only if missing and adds rows, **Fail** stops that dataset if the table exists.
+
+Guardrails worth knowing:
+
+- **Local CSVs are deleted in a `finally`**, so a failed export or load never
+  leaves exported data on disk. The temp directory is removed as well.
+- **Collisions are never silent.** Two datasets normalising to the same name get
+  `_2`, `_3` suffixes, and the API rejects a transfer with duplicate targets.
+- **One dataset failing doesn't stop the rest** — it's marked failed and the run
+  continues.
+- **Row counts are cross-checked.** If Snowflake loads a different number of rows
+  than were exported, the recap says so.
+- Export prefers Domo's bulk CSV endpoint (one atomic snapshot). If that isn't
+  available it pages the query API instead, and any **multi-page** export is
+  flagged in the recap as a possibly inconsistent snapshot, since an unordered
+  paged read can tear if the dataset changes mid-export.
+
+Loading goes through the table stage (`PUT` then `COPY INTO ... PURGE`), so
+nothing is left behind in a named stage.
+
 ## Configuration
 
 Everything set in the UI is written to `.env` (chmod 600, gitignored). The API
@@ -109,7 +148,7 @@ variables override the file if you'd rather inject values another way.
 ## Development
 
 ```bash
-.venv/bin/python -m pytest      # 40 tests
+.venv/bin/python -m pytest      # 94 tests
 cd web && npm run build         # type-check + bundle
 ```
 
@@ -122,6 +161,9 @@ api/
   main.py            FastAPI routes + SSE stream
   runner.py          run orchestration, progress events, history
   checks.py          the six comparisons and their SQL
+  transfer.py        Domo -> Snowflake copy: plan, export, load, cleanup
+  naming.py          Domo names -> legal Snowflake identifiers
+  events.py          thread -> event-loop fan-out for SSE
   domo_client.py     internal Domo API (session-cookie auth)
   snowflake_client.py  key-pair auth, catalog + query
   chrome_cookies.py  Keychain + AES cookie decryption

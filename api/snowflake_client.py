@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+
+
 import snowflake.connector
 from cryptography.hazmat.primitives import serialization
 
@@ -215,6 +217,113 @@ class SnowflakeClient:
             for r in rows
         ]
 
+    def table_exists(self, database: str, schema: str, name: str) -> bool:
+        sql = f"""
+            SELECT COUNT(*)
+            FROM {quote_ident(database)}.INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+        """
+        _, rows = self.query(sql, (schema, name))
+        return bool(rows and rows[0][0])
+
+    def list_schemas(self, database: str) -> list[str]:
+        _, rows = self.query(
+            f"SELECT SCHEMA_NAME FROM {quote_ident(database)}.INFORMATION_SCHEMA.SCHEMATA "
+            "WHERE SCHEMA_NAME <> 'INFORMATION_SCHEMA' ORDER BY 1"
+        )
+        return [r[0] for r in rows]
+
+    # ------------------------------------------------------------- ingestion
+
+    def create_table(
+        self,
+        database: str,
+        schema: str,
+        name: str,
+        columns: list[tuple[str, str]],
+        mode: str = "replace",
+    ) -> str:
+        """Create the destination table. Returns the DDL that was executed.
+
+        mode: "replace" drops any existing table, "append" reuses it (creating
+        it only if absent), "fail" errors when it already exists.
+        """
+        if not columns:
+            raise SnowflakeError(f"Refusing to create {name} with no columns.")
+
+        fqn = f"{quote_ident(database)}.{quote_ident(schema)}.{quote_ident(name)}"
+        body = ",\n  ".join(f"{quote_ident(col)} {col_type}" for col, col_type in columns)
+
+        if mode == "replace":
+            ddl = f"CREATE OR REPLACE TABLE {fqn} (\n  {body}\n)"
+        elif mode == "append":
+            ddl = f"CREATE TABLE IF NOT EXISTS {fqn} (\n  {body}\n)"
+        elif mode == "fail":
+            if self.table_exists(database, schema, name):
+                raise SnowflakeError(
+                    f"{database}.{schema}.{name} already exists. "
+                    "Choose Replace or Append, or rename the target."
+                )
+            ddl = f"CREATE TABLE {fqn} (\n  {body}\n)"
+        else:
+            raise SnowflakeError(f"Unknown write mode {mode!r}.")
+
+        self.query(ddl)
+        return ddl
+
+    def load_csv(self, database: str, schema: str, name: str, csv_path: Path | str) -> dict[str, Any]:
+        """PUT a local CSV to the table stage, then COPY INTO the table.
+
+        The table stage is used so nothing is left behind in a named stage, and
+        PURGE removes the staged file once the load succeeds.
+        """
+        path = Path(csv_path).expanduser().resolve()
+        if not path.exists():
+            raise SnowflakeError(f"Export file missing: {path}")
+
+        fqn = f"{quote_ident(database)}.{quote_ident(schema)}.{quote_ident(name)}"
+        stage = f"@{quote_ident(database)}.{quote_ident(schema)}.%{quote_ident(name)}"
+
+        put_sql = (
+            f"PUT {quote_literal(f'file://{path}')} {stage} "
+            "AUTO_COMPRESS=TRUE OVERWRITE=TRUE PARALLEL=4"
+        )
+        put_columns, put_rows = self.query(put_sql)
+        put_status = dict(zip(put_columns, put_rows[0])) if put_rows else {}
+        if str(put_status.get("status", "UPLOADED")).upper() not in ("UPLOADED", "SKIPPED"):
+            raise SnowflakeError(f"Upload to the Snowflake stage failed: {put_status}")
+
+        copy_sql = f"""
+            COPY INTO {fqn}
+            FROM {stage}
+            FILE_FORMAT = (
+                TYPE = CSV
+                SKIP_HEADER = 1
+                FIELD_OPTIONALLY_ENCLOSED_BY = '"'
+                EMPTY_FIELD_AS_NULL = TRUE
+                NULL_IF = ('', 'NULL', 'null')
+                TRIM_SPACE = FALSE
+                ESCAPE_UNENCLOSED_FIELD = NONE
+            )
+            ON_ERROR = ABORT_STATEMENT
+            PURGE = TRUE
+        """
+        copy_columns, copy_rows = self.query(copy_sql)
+        loaded = 0
+        errors = 0
+        for row in copy_rows:
+            record = dict(zip(copy_columns, row))
+            loaded += int(record.get("rows_loaded") or 0)
+            errors += int(record.get("errors_seen") or 0)
+
+        # PURGE only runs on success; sweep the stage so a retry starts clean.
+        try:
+            self.query(f"REMOVE {stage}")
+        except SnowflakeError:
+            pass
+
+        return {"rowsLoaded": loaded, "errors": errors, "fqn": f"{database}.{schema}.{name}"}
+
     def get_table(self, database: str, schema: str, name: str) -> SnowflakeTable:
         sql = f"""
             SELECT COLUMN_NAME, DATA_TYPE
@@ -248,3 +357,8 @@ class SnowflakeClient:
 def quote_ident(name: str) -> str:
     """Double-quote an identifier for Snowflake, preserving case."""
     return '"' + str(name).replace('"', '""') + '"'
+
+
+def quote_literal(value: str) -> str:
+    """Single-quote a string literal (stage paths, file names)."""
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"

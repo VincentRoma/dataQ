@@ -12,11 +12,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import chrome_cookies, config, runner
+from . import chrome_cookies, config, naming, runner, transfer
 from .checks import CHECKS
 from .config import REPO_ROOT
 from .domo_client import DomoClient, DomoError
-from .models import ConfigUpdate, ImportCookieRequest, RunRequest
+from .models import (
+    ConfigUpdate,
+    ImportCookieRequest,
+    RunRequest,
+    TransferPlanRequest,
+    TransferRequest,
+)
 from .runner import store
 from .snowflake_client import SnowflakeClient, SnowflakeError
 
@@ -24,8 +30,10 @@ WEB_DIST = REPO_ROOT / "web" / "dist"
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    # The runner publishes progress from worker threads; it needs this loop.
-    store.bind_loop(asyncio.get_running_loop())
+    # Workers publish progress from threads; both stores need this loop.
+    loop = asyncio.get_running_loop()
+    store.bind_loop(loop)
+    transfer.store.bind_loop(loop)
     yield
 
 
@@ -169,6 +177,19 @@ async def snowflake_databases() -> dict[str, Any]:
     return {"databases": databases}
 
 
+@app.get("/api/snowflake/schemas")
+async def snowflake_schemas(database: str = "") -> dict[str, Any]:
+    client = _snowflake_client()
+    target = database or config.get("SNOWFLAKE_DATABASE")
+    if not target:
+        raise HTTPException(status_code=400, detail="Pick a database first.")
+    try:
+        schemas = await _in_thread(client.list_schemas, target)
+    finally:
+        await asyncio.to_thread(client.close)
+    return {"schemas": schemas}
+
+
 @app.get("/api/snowflake/tables")
 async def snowflake_tables(q: str = "", database: str = "", limit: int = 100) -> dict[str, Any]:
     client = _snowflake_client()
@@ -275,6 +296,98 @@ async def run_events(run_id: str, request_heartbeat: int = Query(15, alias="hear
 
 def _sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, default=str)}\n\n"
+
+
+# ----------------------------------------------------------------- transfers
+
+
+@app.post("/api/transfer/plan")
+async def transfer_plan(request: TransferPlanRequest) -> dict[str, Any]:
+    ids = [i.strip() for i in request.dataset_ids if i.strip()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="Provide at least one Domo dataset ID.")
+    if len(ids) > 200:
+        raise HTTPException(status_code=400, detail="Plan at most 200 datasets at a time.")
+    return await _in_thread(transfer.build_plan, ids, request.database, request.schema_name)
+
+
+@app.post("/api/transfers")
+async def create_transfer(request: TransferRequest) -> dict[str, Any]:
+    if not request.items:
+        raise HTTPException(status_code=400, detail="Nothing selected to transfer.")
+    if not request.database or not request.schema_name:
+        raise HTTPException(status_code=400, detail="A target database and schema are required.")
+    if request.mode not in ("replace", "append", "fail"):
+        raise HTTPException(status_code=400, detail=f"Unknown write mode {request.mode!r}.")
+
+    names = [i.table_name for i in request.items]
+    duplicates = {n for n in names if names.count(n) > 1}
+    if duplicates:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Duplicate target table name(s): {', '.join(sorted(duplicates))}.",
+        )
+    invalid = [i.table_name for i in request.items if naming.normalize_identifier(i.table_name) != i.table_name]
+    if invalid:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Not valid unquoted Snowflake identifiers: {', '.join(invalid)}.",
+        )
+
+    return transfer.start(request).summary()
+
+
+@app.get("/api/transfers")
+async def list_transfers() -> dict[str, Any]:
+    return {"transfers": transfer.store.list()}
+
+
+@app.get("/api/transfers/{transfer_id}")
+async def get_transfer(transfer_id: str) -> dict[str, Any]:
+    found = transfer.store.get(transfer_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Transfer not found.")
+    return found.to_dict()
+
+
+@app.post("/api/transfers/{transfer_id}/cancel")
+async def cancel_transfer(transfer_id: str) -> dict[str, Any]:
+    if not transfer.store.cancel(transfer_id):
+        raise HTTPException(status_code=409, detail="Transfer is not cancellable.")
+    return {"ok": True}
+
+
+@app.get("/api/transfers/{transfer_id}/events")
+async def transfer_events(transfer_id: str, heartbeat: int = Query(15)) -> StreamingResponse:
+    found = transfer.store.get(transfer_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Transfer not found.")
+
+    async def stream() -> AsyncIterator[str]:
+        queue = transfer.store.subscribe(transfer_id)
+        try:
+            snapshot = found.to_dict()
+            yield _sse({"type": "snapshot", "result": snapshot})
+            if snapshot.get("status") in ("completed", "failed", "cancelled"):
+                yield _sse({"type": "transfer_finished", "transfer": found.summary(), "result": snapshot})
+                return
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=heartbeat)
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+                    continue
+                yield _sse(event)
+                if event.get("type") == "transfer_finished":
+                    break
+        finally:
+            transfer.store.unsubscribe(transfer_id, queue)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
 
 
 @app.get("/api/health")

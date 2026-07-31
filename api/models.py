@@ -70,6 +70,32 @@ class ConfigUpdate(BaseModel):
         return {k: v for k, v in self.model_dump().items() if v is not None}
 
 
+class TransferPlanRequest(BaseModel):
+    dataset_ids: list[str] = Field(default_factory=list, alias="datasetIds")
+    database: str = ""
+    schema_name: str = Field(default="", alias="schema")
+
+    model_config = {"populate_by_name": True}
+
+
+class TransferItem(BaseModel):
+    dataset_id: str = Field(alias="datasetId")
+    dataset_name: str = Field(default="", alias="datasetName")
+    table_name: str = Field(alias="tableName")
+
+    model_config = {"populate_by_name": True}
+
+
+class TransferRequest(BaseModel):
+    items: list[TransferItem] = Field(default_factory=list)
+    database: str
+    schema_name: str = Field(alias="schema")
+    mode: str = "replace"  # replace | append | fail
+    name: str = ""
+
+    model_config = {"populate_by_name": True}
+
+
 class ImportCookieRequest(BaseModel):
     browser: str = "Chrome"
     profile: str = "Default"

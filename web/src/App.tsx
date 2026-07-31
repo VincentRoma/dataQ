@@ -4,9 +4,10 @@ import { Banner } from './components/common'
 import { CompareView } from './views/CompareView'
 import { ResultsView } from './views/ResultsView'
 import { SettingsView } from './views/SettingsView'
+import { TransferView } from './views/TransferView'
 import type { AppConfig } from './types'
 
-type Tab = 'compare' | 'results' | 'settings'
+type Tab = 'compare' | 'results' | 'transfer' | 'settings'
 
 export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null)
@@ -50,6 +51,7 @@ export default function App() {
             [
               ['compare', 'Compare'],
               ['results', 'Results'],
+              ['transfer', 'Transfer'],
               ['settings', 'Settings'],
             ] as Array<[Tab, string]>
           ).map(([key, label]) => (
@@ -85,6 +87,7 @@ export default function App() {
         {config && tab === 'settings' && <SettingsView config={config} onConfigChange={setConfig} />}
         {config && tab === 'compare' && <CompareView config={config} onRunStarted={startRun} />}
         {config && tab === 'results' && <ResultsView runId={runId} onSelectRun={setRunId} />}
+        {config && tab === 'transfer' && <TransferView config={config} />}
       </main>
     </div>
   )

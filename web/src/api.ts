@@ -7,6 +7,10 @@ import type {
   Run,
   RunSummary,
   SnowflakeTable,
+  Transfer,
+  TransferPlan,
+  TransferSummary,
+  WriteMode,
 } from './types'
 
 const BASE = '/api'
@@ -70,4 +74,27 @@ export const api = {
   cancelRun: (id: string) => request<{ ok: boolean }>(`/runs/${id}/cancel`, { method: 'POST' }),
 
   eventsUrl: (id: string) => `${BASE}/runs/${id}/events`,
+
+  // --- transfers ---
+  snowflakeSchemas: (database: string) =>
+    request<{ schemas: string[] }>(`/snowflake/schemas?database=${encodeURIComponent(database)}`),
+
+  planTransfer: (datasetIds: string[], database: string, schema: string) =>
+    request<TransferPlan>('/transfer/plan', {
+      method: 'POST',
+      body: JSON.stringify({ datasetIds, database, schema }),
+    }),
+
+  startTransfer: (body: {
+    items: Array<{ datasetId: string; datasetName: string; tableName: string }>
+    database: string
+    schema: string
+    mode: WriteMode
+    name: string
+  }) => request<TransferSummary>('/transfers', { method: 'POST', body: JSON.stringify(body) }),
+
+  listTransfers: () => request<{ transfers: TransferSummary[] }>('/transfers'),
+  getTransfer: (id: string) => request<Transfer>(`/transfers/${id}`),
+  cancelTransfer: (id: string) => request<{ ok: boolean }>(`/transfers/${id}/cancel`, { method: 'POST' }),
+  transferEventsUrl: (id: string) => `${BASE}/transfers/${id}/events`,
 }

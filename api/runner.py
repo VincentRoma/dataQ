@@ -21,6 +21,7 @@ from . import config
 from .checks import CHECKS_BY_ID, CheckContext, CheckResult, run_check
 from .config import REPO_ROOT
 from .domo_client import DomoClient, DomoError
+from .events import EventBus
 from .models import ComparisonPair, RunRequest, RunSettings
 from .snowflake_client import SnowflakeClient, SnowflakeError
 
@@ -115,47 +116,22 @@ class RunStore:
     def __init__(self) -> None:
         self._runs: dict[str, Run] = {}
         self._cancels: dict[str, threading.Event] = {}
-        self._subscribers: dict[str, list[asyncio.Queue]] = {}
         self._lock = threading.Lock()
-        self._loop: asyncio.AbstractEventLoop | None = None
-
-    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        self._loop = loop
+        self._bus = EventBus()
 
     # ------------------------------------------------------------ pub/sub
 
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._bus.bind_loop(loop)
+
     def subscribe(self, run_id: str) -> asyncio.Queue:
-        queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
-        with self._lock:
-            self._subscribers.setdefault(run_id, []).append(queue)
-        return queue
+        return self._bus.subscribe(run_id)
 
     def unsubscribe(self, run_id: str, queue: asyncio.Queue) -> None:
-        with self._lock:
-            queues = self._subscribers.get(run_id, [])
-            if queue in queues:
-                queues.remove(queue)
-            if not queues:
-                self._subscribers.pop(run_id, None)
+        self._bus.unsubscribe(run_id, queue)
 
     def publish(self, run_id: str, event: dict[str, Any]) -> None:
-        event = {**event, "ts": _now()}
-        with self._lock:
-            queues = list(self._subscribers.get(run_id, []))
-        if not queues or self._loop is None:
-            return
-
-        def deliver() -> None:
-            for queue in queues:
-                try:
-                    queue.put_nowait(event)
-                except asyncio.QueueFull:
-                    pass  # A stalled browser tab must not block the worker.
-
-        try:
-            self._loop.call_soon_threadsafe(deliver)
-        except RuntimeError:
-            pass  # Loop is shutting down.
+        self._bus.publish(run_id, event)
 
     # -------------------------------------------------------------- runs
 
