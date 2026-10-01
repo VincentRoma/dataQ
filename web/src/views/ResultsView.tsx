@@ -57,6 +57,58 @@ export function ResultsView({
   )
 }
 
+function ExportButtons({ run }: { run: Run }) {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState<'xlsx' | 'pdf' | null>(null)
+
+  async function download(format: 'xlsx' | 'pdf') {
+    setBusy(format)
+    setError('')
+    try {
+      // Fetch rather than navigate, so a failure surfaces in the UI instead of
+      // replacing the page with an error body.
+      const response = await fetch(api.exportUrl(run.id, format))
+      if (!response.ok) {
+        const body = await response.json().catch(() => null)
+        throw new Error(body?.detail ?? `Export failed (${response.status})`)
+      }
+      const blob = await response.blob()
+      const name =
+        response.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] ??
+        `qa-${run.id}.${format}`
+
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = name
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      setError(String((e as Error).message))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <>
+      <button className="sm" onClick={() => download('xlsx')} disabled={!!busy} title="Full results as a workbook">
+        {busy === 'xlsx' ? 'Building…' : '↓ Excel'}
+      </button>
+      <button className="sm" onClick={() => download('pdf')} disabled={!!busy} title="Readable report">
+        {busy === 'pdf' ? 'Building…' : '↓ PDF'}
+      </button>
+      {error && (
+        <span style={{ color: 'var(--critical)', fontSize: 12 }}>
+          <span aria-hidden="true">✕</span> {error}
+        </span>
+      )}
+    </>
+  )
+}
+
 function RunHeader({ run, connected }: { run: Run; connected: boolean }) {
   const [cancelling, setCancelling] = useState(false)
   const live = run.status === 'running' || run.status === 'queued'
@@ -88,6 +140,7 @@ function RunHeader({ run, connected }: { run: Run; connected: boolean }) {
             {cancelling ? 'Cancelling…' : 'Cancel run'}
           </button>
         )}
+        {!live && <ExportButtons run={run} />}
       </div>
 
       <div className="col">

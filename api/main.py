@@ -9,10 +9,10 @@ from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import chrome_cookies, config, naming, runner, transfer
+from . import chrome_cookies, config, export, naming, runner, transfer
 from .checks import CHECKS
 from .config import REPO_ROOT
 from .domo_client import DomoClient, DomoError
@@ -247,6 +247,32 @@ async def get_run(run_id: str) -> dict[str, Any]:
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found.")
     return run.to_dict()
+
+
+@app.get("/api/runs/{run_id}/export.{extension}")
+async def export_run(run_id: str, extension: str) -> Response:
+    run = store.get(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found.")
+
+    data = run.to_dict()
+    if data.get("status") in ("queued", "running"):
+        raise HTTPException(status_code=409, detail="Wait for the run to finish before exporting.")
+
+    if extension == "xlsx":
+        payload = await asyncio.to_thread(export.build_excel, data)
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    elif extension == "pdf":
+        payload = await asyncio.to_thread(export.build_pdf, data)
+        media_type = "application/pdf"
+    else:
+        raise HTTPException(status_code=400, detail="Export format must be 'xlsx' or 'pdf'.")
+
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{export.filename(data, extension)}"'},
+    )
 
 
 @app.post("/api/runs/{run_id}/cancel")

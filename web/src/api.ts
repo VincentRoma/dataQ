@@ -74,6 +74,7 @@ export const api = {
   cancelRun: (id: string) => request<{ ok: boolean }>(`/runs/${id}/cancel`, { method: 'POST' }),
 
   eventsUrl: (id: string) => `${BASE}/runs/${id}/events`,
+  exportUrl: (id: string, format: 'xlsx' | 'pdf') => `${BASE}/runs/${id}/export.${format}`,
 
   // --- transfers ---
   snowflakeSchemas: (database: string) =>

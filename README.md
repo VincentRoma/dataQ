@@ -99,6 +99,25 @@ Filter the whole run by status, and search within an ID diff to find a specific
 key. Runs are saved to `.runs/` so history survives a restart. Opening a past
 run replays its full state.
 
+### Exporting results
+
+Once a run finishes, **↓ Excel** and **↓ PDF** appear in the run header.
+
+- **Excel** (`.xlsx`) is the analysis format and carries *every* row: a Summary
+  sheet, a Checks sheet with each check's status, summary and the SQL that ran,
+  and one sheet per check type (row counts, column schema, date ranges, null
+  counts, numeric aggregates, ID differences, ID key samples). Each sheet has a
+  frozen header row and an autofilter.
+- **PDF** is the shareable report: a summary, then a section per comparison pair
+  with its check results and detail tables. Long detail tables are capped at 40
+  rows per table and say how many rows were hidden — export to Excel for the
+  full set.
+
+Both are generated from the same normalised view of the run, so the numbers
+can't drift between formats. Status is always colour *and* text, so the report
+still reads correctly in greyscale. Exports are available for archived runs too,
+and are refused while a run is still in flight.
+
 ## Transfer: Domo → Snowflake
 
 The **Transfer** tab copies whole Domo datasets into Snowflake tables.
@@ -148,7 +167,7 @@ variables override the file if you'd rather inject values another way.
 ## Development
 
 ```bash
-.venv/bin/python -m pytest      # 94 tests
+.venv/bin/python -m pytest      # 108 tests
 cd web && npm run build         # type-check + bundle
 ```
 
@@ -163,6 +182,7 @@ api/
   checks.py          the six comparisons and their SQL
   transfer.py        Domo -> Snowflake copy: plan, export, load, cleanup
   naming.py          Domo names -> legal Snowflake identifiers
+  export.py          Excel + PDF report generation
   events.py          thread -> event-loop fan-out for SSE
   domo_client.py     internal Domo API (session-cookie auth)
   snowflake_client.py  key-pair auth, catalog + query
