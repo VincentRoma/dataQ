@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { Badge, Banner, Field, Tile, bytes, compact, num, timeAgo } from '../components/common'
 import { useTransferStream } from '../useTransferStream'
@@ -8,6 +8,10 @@ type Stage = 'input' | 'plan' | 'running'
 
 /** Mirrors api/naming.py so the UI can validate an edited name before submitting. */
 const IDENTIFIER = /^[A-Z_][A-Z0-9_]*$/
+/** How a quoted column reads in Snowflake SQL. */
+function displayName(name: string) {
+  return IDENTIFIER.test(name) ? name : `"${name.replace(/"/g, '""')}"`
+}
 
 const STEP_LABELS: Record<string, string> = {
   schema: 'Reading schema',
@@ -32,6 +36,12 @@ export function TransferView({ config }: { config: AppConfig }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [transferId, setTransferId] = useState<string | null>(null)
+  // CSV bulk mode: dataset ID -> requested table name, spaced names are quoted.
+  const [csvNames, setCsvNames] = useState<Record<string, string> | null>(null)
+  const [csvFile, setCsvFile] = useState('')
+  const [csvErrors, setCsvErrors] = useState<string[]>([])
+  const fileInput = useRef<HTMLInputElement>(null)
+  const quoteSpaces = csvNames !== null
 
   useEffect(() => {
     api.snowflakeDatabases().then(({ databases }) => setDatabases(databases)).catch(() => setDatabases([]))
@@ -59,7 +69,12 @@ export function TransferView({ config }: { config: AppConfig }) {
     setBusy(true)
     setError('')
     try {
-      const result = await api.planTransfer(datasetIds, database, schema)
+      const result = await api.planTransfer(
+        datasetIds,
+        database,
+        schema,
+        csvNames ? { tableNames: csvNames, quoteSpaces: true } : {},
+      )
       setEntries(result.items)
       setDatabase(result.database)
       setSchema(result.schema)
@@ -71,6 +86,30 @@ export function TransferView({ config }: { config: AppConfig }) {
     } finally {
       setBusy(false)
     }
+  }
+
+  async function loadCsv(file: File) {
+    setBusy(true)
+    setError('')
+    try {
+      const parsed = await api.parseTransferCsv(await file.text())
+      setCsvNames(Object.fromEntries(parsed.rows.map((r) => [r.datasetId, r.tableName])))
+      setCsvErrors(parsed.errors)
+      setCsvFile(file.name)
+      setRaw(parsed.rows.map((r) => r.datasetId).join('\n'))
+    } catch (e) {
+      setError(String((e as Error).message))
+    } finally {
+      setBusy(false)
+      if (fileInput.current) fileInput.current.value = ''
+    }
+  }
+
+  function clearCsv() {
+    setCsvNames(null)
+    setCsvFile('')
+    setCsvErrors([])
+    setRaw('')
   }
 
   const chosen = entries.filter((e) => e.ok && selected[e.datasetId])
@@ -93,6 +132,7 @@ export function TransferView({ config }: { config: AppConfig }) {
         schema,
         mode,
         name,
+        quoteSpaces,
       })
       setTransferId(started.id)
       setStage('running')
@@ -119,13 +159,17 @@ export function TransferView({ config }: { config: AppConfig }) {
       <div className="card">
         <div className="card-head">
           <h2 style={{ flex: 1 }}>Transfer Domo datasets to Snowflake</h2>
-          <span className="sub">Paste dataset IDs, review the generated names, then move them</span>
+          <span className="sub">Paste dataset IDs or upload a CSV, review the names, then move them</span>
         </div>
 
         <div className="col">
           <Field
             label="Domo dataset IDs"
-            hint="One per line, or separated by commas or spaces. Duplicates are ignored."
+            hint={
+              csvFile
+                ? 'Loaded from CSV. Columns with spaces are kept as written and double-quoted.'
+                : 'One per line, or separated by commas or spaces. Duplicates are ignored. Or upload a CSV with "name" and "id" columns.'
+            }
           >
             <textarea
               rows={6}
@@ -133,8 +177,37 @@ export function TransferView({ config }: { config: AppConfig }) {
               placeholder={'2967e691-e253-432a-a59d-d6e574af7dd4\n8f1c02aa-...'}
               onChange={(e) => setRaw(e.target.value)}
               disabled={stage === 'plan'}
+              readOnly={!!csvFile}
             />
           </Field>
+
+          <div className="row">
+            <input
+              ref={fileInput}
+              type="file"
+              accept=".csv,text/csv"
+              style={{ display: 'none' }}
+              onChange={(e) => e.target.files?.[0] && loadCsv(e.target.files[0])}
+            />
+            <button onClick={() => fileInput.current?.click()} disabled={busy || stage === 'plan'}>
+              Upload CSV…
+            </button>
+            {csvFile && (
+              <>
+                <span className="pill">
+                  {csvFile} · {datasetIds.length} row(s) · spaced columns quoted
+                </span>
+                <button className="ghost sm" onClick={clearCsv} disabled={stage === 'plan'}>
+                  Clear CSV
+                </button>
+              </>
+            )}
+          </div>
+          {csvErrors.length > 0 && (
+            <Banner kind="error">
+              {csvErrors.length} CSV row(s) skipped: {csvErrors.join(' ')}
+            </Banner>
+          )}
 
           <div className="row">
             <Field label="Target database">
@@ -347,14 +420,19 @@ function PlanEditor({
                       {entry.targetExists && (
                         <span style={{ color: 'var(--serious)' }}>△ table exists</span>
                       )}
-                      {!!entry.renamedColumns && (
+                      {(!!entry.renamedColumns || !!entry.quotedColumns) && (
                         <button
                           className="ghost sm"
                           onClick={() =>
                             setExpanded(expanded === entry.datasetId ? null : entry.datasetId)
                           }
                         >
-                          {entry.renamedColumns} column(s) renamed
+                          {[
+                            entry.renamedColumns ? `${entry.renamedColumns} column(s) renamed` : '',
+                            entry.quotedColumns ? `${entry.quotedColumns} quoted` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </button>
                       )}
                     </div>
@@ -385,7 +463,7 @@ function PlanEditor({
                     <tr key={column.source}>
                       <td className="mono">{column.source}</td>
                       <td className="mono" style={{ color: column.renamed ? 'var(--serious)' : undefined }}>
-                        {column.target}
+                        {column.quoted ? displayName(column.target) : column.target}
                       </td>
                       <td style={{ color: 'var(--text-muted)' }}>{column.type}</td>
                     </tr>

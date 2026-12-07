@@ -74,6 +74,10 @@ class TransferPlanRequest(BaseModel):
     dataset_ids: list[str] = Field(default_factory=list, alias="datasetIds")
     database: str = ""
     schema_name: str = Field(default="", alias="schema")
+    # From a CSV upload: dataset ID -> requested Snowflake table name.
+    table_names: dict[str, str] = Field(default_factory=dict, alias="tableNames")
+    # Keep table/column names that contain spaces verbatim, double-quoted.
+    quote_spaces: bool = Field(default=False, alias="quoteSpaces")
 
     model_config = {"populate_by_name": True}
 
@@ -92,8 +96,13 @@ class TransferRequest(BaseModel):
     schema_name: str = Field(alias="schema")
     mode: str = "replace"  # replace | append | fail
     name: str = ""
+    quote_spaces: bool = Field(default=False, alias="quoteSpaces")
 
     model_config = {"populate_by_name": True}
+
+
+class TransferCsvRequest(BaseModel):
+    csv: str
 
 
 class ImportCookieRequest(BaseModel):

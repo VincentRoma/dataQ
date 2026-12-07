@@ -456,3 +456,82 @@ def test_transfer_history_persists(client, fake_transfer_backends):
 def test_unknown_transfer_is_404(client):
     assert client.get("/api/transfers/nope").status_code == 404
     assert client.get("/api/transfers/nope/events").status_code == 404
+
+
+# ----------------------------------------------------------- CSV bulk mode
+
+
+def test_parse_mapping_csv(client):
+    text = '﻿Name,ID\n"Sales Orders",ds-1\nCUSTOMERS,ds-2\n\n,ds-3\nDup,ds-1\nNo id,\n'
+    response = client.post("/api/transfer/parse-csv", json={"csv": text})
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert [(r["datasetId"], r["tableName"]) for r in body["rows"]] == [
+        ("ds-1", "Sales Orders"),
+        ("ds-2", "CUSTOMERS"),
+        ("ds-3", ""),  # blank name falls back to the Domo-derived suggestion
+    ]
+    assert any("already listed on line 2" in e for e in body["errors"])
+    assert any("missing id" in e for e in body["errors"])
+
+
+def test_parse_mapping_csv_accepts_semicolons():
+    body = transfer.parse_mapping_csv("id;name\nds-1;My Table\n")
+    assert body["rows"][0]["tableName"] == "My Table"
+
+
+def test_parse_mapping_csv_requires_both_columns(client):
+    response = client.post("/api/transfer/parse-csv", json={"csv": "dataset,table\na,b\n"})
+    assert response.status_code == 400
+    assert '"id"' in response.json()["detail"]
+
+
+def test_plan_uses_csv_names_and_quotes_only_spaced_columns(client, fake_transfer_backends):
+    body = client.post(
+        "/api/transfer/plan",
+        json={
+            "datasetIds": [DATASET_ID],
+            "database": "D",
+            "schema": "S",
+            "tableNames": {DATASET_ID: "Sales Orders"},
+            "quoteSpaces": True,
+        },
+    ).json()
+    entry = body["items"][0]
+
+    assert entry["suggestedName"] == "SALES_ORDERS"  # table names are never quoted
+    assert "quoted" not in entry
+    targets = {c["source"]: c["target"] for c in entry["columns"]}
+    assert targets["Order Id"] == "Order Id"
+    assert targets["Amount"] == "AMOUNT"
+    assert entry["quotedColumns"] == sum(1 for s in targets if " " in s)
+
+
+def test_plan_normalises_a_csv_name_without_spaces(client, fake_transfer_backends):
+    body = client.post(
+        "/api/transfer/plan",
+        json={"datasetIds": [DATASET_ID], "tableNames": {DATASET_ID: "orders"}, "quoteSpaces": True,
+              "database": "D", "schema": "S"},
+    ).json()
+    assert body["items"][0]["suggestedName"] == "ORDERS"
+    assert body["items"][0]["nameChanged"] is True
+
+
+def test_quoted_transfer_keeps_spaced_column_names(client, fake_transfer_backends):
+    state = fake_transfer_backends()
+    request = {**REQUEST, "quoteSpaces": True, "items": [{"datasetId": DATASET_ID, "tableName": "SALES_ORDERS"}]}
+    response = client.post("/api/transfers", json=request)
+    assert response.status_code == 200, response.text
+    result = wait_for(client, response.json()["id"])
+
+    assert result["status"] == "completed"
+    assert result["items"][0]["target"] == "ANALYTICS.PUBLIC.SALES_ORDERS"
+    created = state["snowflake"].created[0]
+    assert created[2] == "SALES_ORDERS"
+    assert [c[0] for c in created[3]] == ["Order Id", "Order Date", "AMOUNT", "REGION"]
+
+
+def test_spaced_table_names_are_rejected_even_in_quote_mode(client):
+    request = {**REQUEST, "quoteSpaces": True, "items": [{"datasetId": "a", "tableName": "Sales Orders"}]}
+    assert client.post("/api/transfers", json=request).status_code == 400

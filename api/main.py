@@ -20,6 +20,7 @@ from .models import (
     ConfigUpdate,
     ImportCookieRequest,
     RunRequest,
+    TransferCsvRequest,
     TransferPlanRequest,
     TransferRequest,
 )
@@ -334,7 +335,22 @@ async def transfer_plan(request: TransferPlanRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Provide at least one Domo dataset ID.")
     if len(ids) > 200:
         raise HTTPException(status_code=400, detail="Plan at most 200 datasets at a time.")
-    return await _in_thread(transfer.build_plan, ids, request.database, request.schema_name)
+    return await _in_thread(
+        transfer.build_plan,
+        ids,
+        request.database,
+        request.schema_name,
+        request.table_names,
+        request.quote_spaces,
+    )
+
+
+@app.post("/api/transfer/parse-csv")
+async def transfer_parse_csv(request: TransferCsvRequest) -> dict[str, Any]:
+    try:
+        return transfer.parse_mapping_csv(request.csv)
+    except transfer.MappingCsvError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/transfers")

@@ -8,6 +8,7 @@ import type {
   RunSummary,
   SnowflakeTable,
   Transfer,
+  MappingCsv,
   TransferPlan,
   TransferSummary,
   WriteMode,
@@ -80,11 +81,19 @@ export const api = {
   snowflakeSchemas: (database: string) =>
     request<{ schemas: string[] }>(`/snowflake/schemas?database=${encodeURIComponent(database)}`),
 
-  planTransfer: (datasetIds: string[], database: string, schema: string) =>
+  planTransfer: (
+    datasetIds: string[],
+    database: string,
+    schema: string,
+    options: { tableNames?: Record<string, string>; quoteSpaces?: boolean } = {},
+  ) =>
     request<TransferPlan>('/transfer/plan', {
       method: 'POST',
-      body: JSON.stringify({ datasetIds, database, schema }),
+      body: JSON.stringify({ datasetIds, database, schema, ...options }),
     }),
+
+  parseTransferCsv: (csv: string) =>
+    request<MappingCsv>('/transfer/parse-csv', { method: 'POST', body: JSON.stringify({ csv }) }),
 
   startTransfer: (body: {
     items: Array<{ datasetId: string; datasetName: string; tableName: string }>
@@ -92,6 +101,7 @@ export const api = {
     schema: string
     mode: WriteMode
     name: string
+    quoteSpaces?: boolean
   }) => request<TransferSummary>('/transfers', { method: 'POST', body: JSON.stringify(body) }),
 
   listTransfers: () => request<{ transfers: TransferSummary[] }>('/transfers'),

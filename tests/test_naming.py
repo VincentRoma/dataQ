@@ -100,3 +100,28 @@ def test_is_already_valid_flags_only_changed_names():
 )
 def test_type_mapping(domo, expected):
     assert snowflake_type(domo) == expected
+
+
+# ------------------------------------------------- quoted names (CSV bulk mode)
+
+from api.naming import quote_spaced_columns, quote_spaced_identifier
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("Order Date", "Order Date"),  # spaced: kept verbatim, quoted later
+        ("  Order Date  ", "Order Date"),  # outer whitespace never survives
+        ("Sales — Québec (2024)", "Sales — Québec (2024)"),
+        ("orderId", "ORDER_ID"),  # no space: normalised as usual
+        ("Amount", "AMOUNT"),
+        ("", "UNNAMED"),
+    ],
+)
+def test_quote_spaced_identifier(raw, expected):
+    assert quote_spaced_identifier(raw) == expected
+
+
+def test_quote_spaced_columns_mixes_quoted_and_normalised():
+    assert quote_spaced_columns(["Order Id", "amount", "AMOUNT"]) == ["Order Id", "AMOUNT", "AMOUNT_2"]
+

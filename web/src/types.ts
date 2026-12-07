@@ -136,6 +136,8 @@ export interface ColumnMapping {
   target: string
   type: string
   renamed?: boolean
+  /** Column kept verbatim as a double-quoted identifier (CSV bulk mode, name has spaces). */
+  quoted?: boolean
 }
 
 export interface PlanEntry {
@@ -144,12 +146,19 @@ export interface PlanEntry {
   error: string
   domoName: string
   suggestedName: string
+  requestedName?: string
   nameChanged?: boolean
+  quotedColumns?: number
   rowCount?: number | null
   columnCount?: number
   renamedColumns?: number
   targetExists?: boolean
   columns: ColumnMapping[]
+}
+
+export interface MappingCsv {
+  rows: Array<{ datasetId: string; tableName: string; line: number }>
+  errors: string[]
 }
 
 export interface TransferPlan {

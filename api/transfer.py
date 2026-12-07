@@ -7,6 +7,8 @@ removed in a `finally` so a failure never leaves data on disk.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import shutil
 import tempfile
@@ -22,7 +24,14 @@ from .config import REPO_ROOT
 from .domo_client import DomoClient, DomoError
 from .events import EventBus, now_iso
 from .models import TransferItem, TransferRequest
-from .naming import normalize_columns, snowflake_type, suggest_table_names
+from .naming import (
+    has_space,
+    normalize_columns,
+    normalize_identifier,
+    quote_spaced_columns,
+    snowflake_type,
+    suggest_table_names,
+)
 from .snowflake_client import SnowflakeClient, SnowflakeError
 
 TRANSFERS_DIR = Path(REPO_ROOT) / ".runs" / "transfers"
@@ -95,6 +104,7 @@ class Transfer:
     schema: str
     mode: str
     items: list[ItemState]
+    quote_spaces: bool = False
     status: str = QUEUED
     error: str = ""
     created_at: str = field(default_factory=now_iso)
@@ -124,6 +134,7 @@ class Transfer:
             "database": self.database,
             "schema": self.schema,
             "mode": self.mode,
+            "quoteSpaces": self.quote_spaces,
             "status": self.status,
             "error": self.error,
             "createdAt": self.created_at,
@@ -184,6 +195,7 @@ class TransferStore:
             schema=request.schema_name,
             mode=request.mode,
             items=items,
+            quote_spaces=request.quote_spaces,
             total_steps=len(items) * len(STEPS),
         )
         with self._lock:
@@ -262,7 +274,76 @@ store = TransferStore()
 # ------------------------------------------------------------------- planning
 
 
-def build_plan(dataset_ids: list[str], database: str, schema: str) -> dict[str, Any]:
+MAX_CSV_ROWS = 200
+
+
+class MappingCsvError(ValueError):
+    """The uploaded mapping CSV can't be used at all (bad header, empty)."""
+
+
+def parse_mapping_csv(text: str) -> dict[str, Any]:
+    """Read a bulk-transfer CSV with `id` and `name` columns.
+
+    `id` is the Domo dataset ID, `name` the Snowflake table name wanted for it.
+    Header matching ignores case and surrounding spaces; comma, semicolon and
+    tab delimiters are accepted (Excel exports vary by locale). Row-level
+    problems are returned as `errors` rather than failing the whole file.
+    """
+    text = (text or "").lstrip("\ufeff")  # Excel's UTF-8 BOM
+    if not text.strip():
+        raise MappingCsvError("The CSV file is empty.")
+
+    try:
+        dialect = csv.Sniffer().sniff(text.split("\n", 1)[0], delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+    reader = csv.reader(io.StringIO(text), dialect)
+
+    header = next(reader, [])
+    columns = [h.strip().lower() for h in header]
+    if "id" not in columns or "name" not in columns:
+        raise MappingCsvError(
+            'The CSV needs an "id" column (Domo dataset ID) and a "name" column '
+            f"(Snowflake table name). Found: {', '.join(h.strip() for h in header) or 'nothing'}."
+        )
+    id_at, name_at = columns.index("id"), columns.index("name")
+
+    rows: list[dict[str, Any]] = []
+    errors: list[str] = []
+    seen: dict[str, int] = {}
+    for line, record in enumerate(reader, start=2):
+        if not any(cell.strip() for cell in record):
+            continue
+        dataset_id = record[id_at].strip() if id_at < len(record) else ""
+        table_name = record[name_at].strip() if name_at < len(record) else ""
+        if not dataset_id:
+            errors.append(f"Line {line}: missing id.")
+            continue
+        if dataset_id in seen:
+            errors.append(f"Line {line}: dataset {dataset_id} already listed on line {seen[dataset_id]}.")
+            continue
+        seen[dataset_id] = line
+        rows.append({"datasetId": dataset_id, "tableName": table_name, "line": line})
+
+    if len(rows) > MAX_CSV_ROWS:
+        raise MappingCsvError(f"The CSV lists {len(rows)} datasets; transfer at most {MAX_CSV_ROWS} at a time.")
+    if not rows:
+        raise MappingCsvError("The CSV has no usable rows." + (f" {' '.join(errors)}" if errors else ""))
+
+    return {"rows": rows, "errors": errors}
+
+
+def target_columns(names: list[str], quote_spaces: bool) -> list[str]:
+    return quote_spaced_columns(names) if quote_spaces else normalize_columns(names)
+
+
+def build_plan(
+    dataset_ids: list[str],
+    database: str,
+    schema: str,
+    table_names: dict[str, str] | None = None,
+    quote_spaces: bool = False,
+) -> dict[str, Any]:
     """Inspect each dataset and propose a normalised Snowflake table name.
 
     Runs before anything is written, so the user confirms real names against
@@ -309,8 +390,14 @@ def build_plan(dataset_ids: list[str], database: str, schema: str) -> dict[str, 
 
         # Suggest names across the whole batch so in-batch collisions are resolved.
         suggestions = suggest_table_names([d.name if d else i for i, d, _ in resolved])
+        requested_names = table_names or {}
 
         for (dataset_id, dataset, error), suggested in zip(resolved, suggestions):
+            # A name given in the CSV wins over the one derived from Domo. Table
+            # names are always normalised; only columns are ever quoted.
+            requested = (requested_names.get(dataset_id) or "").strip()
+            if requested:
+                suggested = normalize_identifier(requested)
             if dataset is None:
                 entries.append(
                     {
@@ -319,19 +406,21 @@ def build_plan(dataset_ids: list[str], database: str, schema: str) -> dict[str, 
                         "error": error,
                         "domoName": "",
                         "suggestedName": "",
+                        "requestedName": requested,
                         "columns": [],
                     }
                 )
                 continue
 
             source_names = [c.name for c in dataset.columns]
-            target_names = normalize_columns(source_names)
+            target_names = target_columns(source_names, quote_spaces)
             mapping = [
                 {
                     "source": source,
                     "target": target,
                     "type": snowflake_type(column.type),
                     "renamed": source != target,
+                    "quoted": quote_spaces and has_space(target),
                 }
                 for source, target, column in zip(source_names, target_names, dataset.columns)
             ]
@@ -349,10 +438,12 @@ def build_plan(dataset_ids: list[str], database: str, schema: str) -> dict[str, 
                     "error": "",
                     "domoName": dataset.name,
                     "suggestedName": suggested,
-                    "nameChanged": suggested != dataset.name,
+                    "requestedName": requested,
+                    "nameChanged": suggested != (requested or dataset.name),
                     "rowCount": dataset.row_count,
                     "columnCount": len(mapping),
                     "renamedColumns": sum(1 for m in mapping if m["renamed"]),
+                    "quotedColumns": sum(1 for m in mapping if m["quoted"]),
                     "targetExists": exists,
                     "columns": mapping,
                 }
@@ -492,7 +583,7 @@ def _transfer_one(
         state.source_rows = dataset.row_count
 
         source_names = [c.name for c in dataset.columns]
-        target_names = normalize_columns(source_names)
+        target_names = target_columns(source_names, transfer.quote_spaces)
         state.column_mapping = [
             {"source": s, "target": t, "type": snowflake_type(c.type)}
             for s, t, c in zip(source_names, target_names, dataset.columns)

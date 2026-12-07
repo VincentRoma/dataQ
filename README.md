@@ -136,6 +136,25 @@ The **Transfer** tab copies whole Domo datasets into Snowflake tables.
 5. On completion a **recap** lists every dataset, its final table name, rows
    loaded, CSV size, and confirms the local files were deleted.
 
+**Bulk CSV upload.** Instead of pasting IDs, click **Upload CSV…** and pick a
+file with `name` and `id` columns (header case doesn't matter; comma, semicolon
+or tab separated):
+
+```csv
+name,id
+Sales Orders,2967e691-e253-432a-a59d-d6e574af7dd4
+CUSTOMERS,8f1c02aa-...
+```
+
+`name` is the Snowflake table to create and `id` is the Domo dataset to copy
+into it. In this mode **any column in the transferred dataset whose name
+contains a space is kept exactly as written and double-quoted** (`"Order
+Date"`), so you don't have to fix columns table by table. Other columns, and the
+table names themselves, are normalized as usual (`Sales Orders` →
+`SALES_ORDERS`, `orderId` → `ORDER_ID`). A blank `name` falls
+back to the name suggested from the Domo dataset. Duplicate IDs and rows with
+no ID are skipped and listed.
+
 Write modes: **Replace** drops and recreates the table, **Append** creates it
 only if missing and adds rows, **Fail** stops that dataset if the table exists.
 
@@ -167,7 +186,7 @@ variables override the file if you'd rather inject values another way.
 ## Development
 
 ```bash
-.venv/bin/python -m pytest      # 108 tests
+.venv/bin/python -m pytest      # 133 tests
 cd web && npm run build         # type-check + bundle
 ```
 

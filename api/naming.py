@@ -123,3 +123,36 @@ _TYPE_MAP = {
 
 def snowflake_type(domo_type: str) -> str:
     return _TYPE_MAP.get(str(domo_type or "").upper().strip(), "VARCHAR")
+
+
+# ------------------------------------------------- quoted names (CSV bulk mode)
+#
+# A bulk CSV upload keeps column names that contain spaces exactly as written,
+# as double-quoted identifiers ("Order Date"), instead of folding them to
+# ORDER_DATE. Columns without spaces, and all table names, are still normalised
+# as above.
+
+_WHITESPACE = re.compile(r"\s")
+
+
+def has_space(raw: str) -> bool:
+    return bool(_WHITESPACE.search(str(raw or "").strip()))
+
+
+def quote_spaced_identifier(raw: str, fallback: str = "UNNAMED") -> str:
+    """Keep a spaced name verbatim (it will be double-quoted); normalise the rest.
+
+    >>> quote_spaced_identifier("Order Date")
+    'Order Date'
+    >>> quote_spaced_identifier("orderId")
+    'ORDER_ID'
+    """
+    text = str(raw or "").strip()
+    if has_space(text):
+        return text[:MAX_IDENTIFIER_LENGTH].rstrip()
+    return normalize_identifier(text, fallback=fallback)
+
+
+def quote_spaced_columns(names: list[str]) -> list[str]:
+    return dedupe([quote_spaced_identifier(n, fallback=f"COLUMN_{i + 1}") for i, n in enumerate(names)])
+
